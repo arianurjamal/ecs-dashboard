@@ -1,5 +1,6 @@
 import { ECSClient } from "@aws-sdk/client-ecs"
 import { CloudWatchClient } from "@aws-sdk/client-cloudwatch"
+import { CloudWatchLogsClient } from "@aws-sdk/client-cloudwatch-logs"
 import { fromIni } from "@aws-sdk/credential-providers"
 
 // AWS Configuration with flexible credential handling
@@ -52,6 +53,17 @@ export const createCloudWatchClient = () => {
     return new CloudWatchClient(config)
   } catch (error) {
     console.error("Failed to create CloudWatch client:", error)
+    throw error
+  }
+}
+
+// Create CloudWatch Logs client with flexible credential handling
+export const createCloudWatchLogsClient = () => {
+  try {
+    const config = getAWSConfig()
+    return new CloudWatchLogsClient(config)
+  } catch (error) {
+    console.error("Failed to create CloudWatch Logs client:", error)
     throw error
   }
 }

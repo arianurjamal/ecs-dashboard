@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@aws-sdk/client-cloudwatch": "^3.908.0",
+    "@aws-sdk/client-cloudwatch-logs": "^3.1198.0",
     "@aws-sdk/client-ecs": "latest",
     "@aws-sdk/client-secrets-manager": "^3.927.0",
     "@aws-sdk/credential-providers": "^3.840.0",

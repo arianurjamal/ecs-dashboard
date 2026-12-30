@@ -36,6 +36,7 @@ import {
   Plus,
   Minus,
   SlidersHorizontal,
+  ScrollText,
 } from "lucide-react"
 import { Skeleton } from "@/components/ui/skeleton"
 
@@ -95,6 +96,19 @@ interface AWSHealthStatus {
   timestamp: string
 }
 
+interface TaskLogEntry {
+  taskId: string
+  lastStatus: string
+  startedAt: string | null
+  logGroupName: string | null
+  logStreamName: string | null
+  events: Array<{ timestamp: string | null; message: string }>
+  error?: string
+}
+
+const CLUSTER_LOG_FILTER = "?JGroups ?Infinispan ?ISPN ?GMS ?members"
+const CLUSTER_LOG_HIGHLIGHT = /jgroups|infinispan|ispn|gms|members/i
+
 export default function ECSStatusDashboard() {
   // Initialize with fallback data for better loading experience and build compatibility
   const [clusters, setClusters] = useState<ClusterData[]>(FALLBACK_CLUSTER_DATA)
@@ -113,6 +127,11 @@ export default function ECSStatusDashboard() {
   const [desiredCountInput, setDesiredCountInput] = useState<string>("0")
   const [scaling, setScaling] = useState(false)
   const [scaleError, setScaleError] = useState<string | null>(null)
+  const [logsTarget, setLogsTarget] = useState<ServiceStatus | null>(null)
+  const [logsFilter, setLogsFilter] = useState<string>("")
+  const [logsData, setLogsData] = useState<{ logGroupName: string | null; tasks: TaskLogEntry[] } | null>(null)
+  const [loadingLogs, setLoadingLogs] = useState(false)
+  const [logsError, setLogsError] = useState<string | null>(null)
 
   const MAX_DESIRED_COUNT = 50
 
@@ -420,6 +439,42 @@ export default function ECSStatusDashboard() {
     setScaleTarget(service)
     setDesiredCountInput(String(service.desiredCount))
     setScaleError(null)
+  }
+
+  const fetchTaskLogs = async (service: ServiceStatus, filterPattern: string) => {
+    try {
+      setLoadingLogs(true)
+      setLogsError(null)
+
+      const response = await fetch("/api/ecs-logs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          clusterName: selectedCluster,
+          serviceName: service.serviceName,
+          filterPattern,
+        }),
+      })
+
+      const data = await response.json()
+      if (!response.ok) {
+        throw new Error(data.error || "Failed to fetch CloudWatch logs")
+      }
+
+      setLogsData({ logGroupName: data.logGroupName, tasks: data.tasks })
+    } catch (err) {
+      setLogsError(err instanceof Error ? err.message : "Failed to fetch CloudWatch logs")
+    } finally {
+      setLoadingLogs(false)
+    }
+  }
+
+  const openLogsDialog = (service: ServiceStatus) => {
+    setLogsTarget(service)
+    setLogsFilter(CLUSTER_LOG_FILTER)
+    setLogsData(null)
+    setLogsError(null)
+    void fetchTaskLogs(service, CLUSTER_LOG_FILTER)
   }
 
   const parsedDesiredCount = Number(desiredCountInput)
@@ -925,7 +980,7 @@ export default function ECSStatusDashboard() {
                           <TableHead>Task Definition</TableHead>
                           <TableHead>Last Deployment</TableHead>
                           <TableHead>Created</TableHead>
-                          <TableHead className="w-36">Actions</TableHead>
+                          <TableHead className="w-44">Actions</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -1202,6 +1257,21 @@ export default function ECSStatusDashboard() {
                                   <Button
                                     variant="outline"
                                     size="sm"
+                                    onClick={() => openLogsDialog(service)}
+                                    disabled={service.runningCount === 0}
+                                    className="flex items-center gap-1 hover:bg-amber-50 hover:border-amber-300"
+                                    title={
+                                      service.runningCount === 0
+                                        ? "No running tasks available for logs"
+                                        : `View per-task CloudWatch startup logs for ${service.serviceName}`
+                                    }
+                                    aria-label={`View startup logs for ${service.serviceName}`}
+                                  >
+                                    <ScrollText className="w-3 h-3" />
+                                  </Button>
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
                                     onClick={() => handleConnectShell(service.serviceName, selectedCluster)}
                                     disabled={service.runningCount === 0}
                                     className="flex items-center gap-1 hover:bg-green-50 hover:border-green-300"
@@ -1360,6 +1430,160 @@ export default function ECSStatusDashboard() {
                 </Button>
               </DialogFooter>
             </form>
+          </DialogContent>
+        </Dialog>
+
+        <Dialog
+          open={logsTarget !== null}
+          onOpenChange={(open) => {
+            if (!open) {
+              setLogsTarget(null)
+              setLogsError(null)
+            }
+          }}
+        >
+          <DialogContent className="sm:max-w-4xl max-h-[85vh] flex flex-col">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2">
+                Startup Logs — {logsTarget?.serviceName}
+                {logsTarget && (
+                  <Badge variant="outline">
+                    Running {logsTarget.runningCount}/{logsTarget.desiredCount}
+                  </Badge>
+                )}
+              </DialogTitle>
+              <DialogDescription>
+                {logsData?.logGroupName ? (
+                  <span className="font-mono">{logsData.logGroupName}</span>
+                ) : (
+                  "CloudWatch Logs per running task"
+                )}{" "}
+                ({selectedCluster})
+              </DialogDescription>
+            </DialogHeader>
+
+            {logsTarget && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  void fetchTaskLogs(logsTarget, logsFilter)
+                }}
+                className="flex flex-wrap items-center gap-2"
+              >
+                <Input
+                  value={logsFilter}
+                  onChange={(e) => setLogsFilter(e.target.value)}
+                  placeholder="CloudWatch filter pattern (empty = first 300 startup lines)"
+                  className="flex-1 min-w-[220px] font-mono text-xs"
+                  aria-label="CloudWatch log filter pattern"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={loadingLogs}
+                  onClick={() => {
+                    setLogsFilter(CLUSTER_LOG_FILTER)
+                    void fetchTaskLogs(logsTarget, CLUSTER_LOG_FILTER)
+                  }}
+                >
+                  JGroups/Infinispan
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={loadingLogs}
+                  onClick={() => {
+                    setLogsFilter("")
+                    void fetchTaskLogs(logsTarget, "")
+                  }}
+                >
+                  All Startup
+                </Button>
+                <Button type="submit" size="sm" disabled={loadingLogs}>
+                  {loadingLogs ? (
+                    <Loader2 className="w-3 h-3 mr-1 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3 h-3 mr-1" />
+                  )}
+                  Fetch
+                </Button>
+              </form>
+            )}
+
+            <div className="flex-1 overflow-y-auto space-y-3 pr-1">
+              {logsError && (
+                <Alert variant="destructive">
+                  <AlertCircle className="h-4 w-4" />
+                  <AlertDescription>{logsError}</AlertDescription>
+                </Alert>
+              )}
+
+              {loadingLogs && (
+                <div className="flex items-center justify-center py-8 text-sm text-gray-500">
+                  <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                  Loading per-task CloudWatch logs...
+                </div>
+              )}
+
+              {!loadingLogs && logsData && logsData.tasks.length === 0 && (
+                <div className="text-center py-8 text-sm text-gray-500">
+                  No running tasks found for this service.
+                </div>
+              )}
+
+              {!loadingLogs &&
+                logsData?.tasks.map((task) => (
+                  <div key={task.taskId} className="rounded-md border">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-gray-50 px-3 py-2 text-xs">
+                      <div className="font-mono font-medium">
+                        Task: {task.taskId}
+                        {task.logStreamName && (
+                          <span className="ml-2 text-gray-500 font-normal">{task.logStreamName}</span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 text-gray-600">
+                        <Badge variant="outline" className="text-[10px]">
+                          {task.lastStatus}
+                        </Badge>
+                        {task.startedAt && (
+                          <span>Started: {new Date(task.startedAt).toLocaleString()}</span>
+                        )}
+                        <span>{task.events.length} lines</span>
+                      </div>
+                    </div>
+
+                    {task.error ? (
+                      <div className="p-3 text-xs text-red-600">{task.error}</div>
+                    ) : task.events.length === 0 ? (
+                      <div className="p-3 text-xs text-gray-500">
+                        No matching log events found. Try clicking &quot;All Startup&quot; or check another filter.
+                      </div>
+                    ) : (
+                      <pre className="max-h-60 overflow-auto bg-gray-950 p-3 text-[11px] leading-relaxed text-gray-100 font-mono">
+                        {task.events.map((ev, idx) => (
+                          <div
+                            key={idx}
+                            className={
+                              CLUSTER_LOG_HIGHLIGHT.test(ev.message)
+                                ? "bg-yellow-500/20 text-yellow-100 px-1 -mx-1"
+                                : ""
+                            }
+                          >
+                            {ev.timestamp && (
+                              <span className="text-gray-400 mr-2">
+                                {new Date(ev.timestamp).toLocaleTimeString()}
+                              </span>
+                            )}
+                            {ev.message.trimEnd()}
+                          </div>
+                        ))}
+                      </pre>
+                    )}
+                  </div>
+                ))}
+            </div>
           </DialogContent>
         </Dialog>
       </div>
