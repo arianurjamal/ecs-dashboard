@@ -7,6 +7,8 @@ import {
   SecretsManagerClient,
   ListSecretsCommand,
   CreateSecretCommand,
+  type ListSecretsCommandOutput,
+  type SecretListEntry,
 } from '@aws-sdk/client-secrets-manager'
 
 const client = new SecretsManagerClient({
@@ -17,12 +19,27 @@ const client = new SecretsManagerClient({
 export async function GET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url)
-    const maxResults = Number.parseInt(searchParams.get('maxResults') || '100')
+    const maxResults = Number.parseInt(searchParams.get('maxResults') || '100', 10)
+    const pageSize = Number.isNaN(maxResults) ? 100 : Math.min(Math.max(maxResults, 1), 100)
 
-    const command = new ListSecretsCommand({ MaxResults: maxResults })
-    const response = await client.send(command)
+    const allSecrets: SecretListEntry[] = []
+    let nextToken: string | undefined = undefined
 
-    const secrets = (response.SecretList || []).map((secret) => ({
+    do {
+      const command = new ListSecretsCommand({
+        MaxResults: pageSize,
+        NextToken: nextToken,
+      })
+      const response: ListSecretsCommandOutput = await client.send(command)
+
+      if (response.SecretList) {
+        allSecrets.push(...response.SecretList)
+      }
+
+      nextToken = response.NextToken
+    } while (nextToken)
+
+    const secrets = allSecrets.map((secret) => ({
       arn: secret.ARN || '',
       name: secret.Name || '',
       description: secret.Description,

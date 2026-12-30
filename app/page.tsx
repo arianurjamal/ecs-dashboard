@@ -11,6 +11,16 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import {
   RefreshCw,
   Server,
   Activity,
@@ -23,6 +33,9 @@ import {
   WifiOff,
   Terminal,
   BarChart3,
+  Plus,
+  Minus,
+  SlidersHorizontal,
 } from "lucide-react"
 import { Skeleton } from "@/components/ui/skeleton"
 
@@ -96,6 +109,12 @@ export default function ECSStatusDashboard() {
   const [statusFilter, setStatusFilter] = useState<string | null>(null)
   const [loadingMetrics, setLoadingMetrics] = useState<Set<string>>(new Set())
   const [metricsData, setMetricsData] = useState<Map<string, ServiceMetrics>>(new Map())
+  const [scaleTarget, setScaleTarget] = useState<ServiceStatus | null>(null)
+  const [desiredCountInput, setDesiredCountInput] = useState<string>("0")
+  const [scaling, setScaling] = useState(false)
+  const [scaleError, setScaleError] = useState<string | null>(null)
+
+  const MAX_DESIRED_COUNT = 50
 
   const clusterNames = ["kairos-pay-cluster-ecs-iac", "kairos-his-cluster-ecs-iac", "kairos-pas-cluster-ecs-iac", "kairos-fe-cluster-ecs-iac"]
 
@@ -395,6 +414,98 @@ export default function ECSStatusDashboard() {
 
   const clearFilter = () => {
     setStatusFilter(null)
+  }
+
+  const openScaleDialog = (service: ServiceStatus) => {
+    setScaleTarget(service)
+    setDesiredCountInput(String(service.desiredCount))
+    setScaleError(null)
+  }
+
+  const parsedDesiredCount = Number(desiredCountInput)
+  const isDesiredCountValid =
+    desiredCountInput.trim() !== "" &&
+    Number.isInteger(parsedDesiredCount) &&
+    parsedDesiredCount >= 0 &&
+    parsedDesiredCount <= MAX_DESIRED_COUNT
+
+  const handleScaleStep = (delta: number) => {
+    const base = isDesiredCountValid ? parsedDesiredCount : (scaleTarget?.desiredCount ?? 0)
+    const next = Math.min(MAX_DESIRED_COUNT, Math.max(0, base + delta))
+    setDesiredCountInput(String(next))
+    setScaleError(null)
+  }
+
+  const handleScaleSubmit = async (e?: React.FormEvent) => {
+    e?.preventDefault()
+    if (!scaleTarget) return
+
+    if (!isDesiredCountValid) {
+      setScaleError(`Enter a whole number between 0 and ${MAX_DESIRED_COUNT}`)
+      return
+    }
+
+    if (parsedDesiredCount === scaleTarget.desiredCount) return
+
+    try {
+      setScaling(true)
+      setScaleError(null)
+      setError(null)
+
+      const response = await fetch("/api/ecs-scale", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          clusterName: selectedCluster,
+          serviceName: scaleTarget.serviceName,
+          desiredCount: parsedDesiredCount,
+        }),
+      })
+
+      const data = await response.json()
+
+      if (!response.ok) {
+        throw new Error(data.error || "Failed to update desired task count")
+      }
+
+      const updatedClusters = clusters.map((cluster) => {
+        if (cluster.clusterName !== selectedCluster) return cluster
+        const services = cluster.services.map((svc) =>
+          svc.serviceName === scaleTarget.serviceName
+            ? {
+                ...svc,
+                desiredCount: data.desiredCount,
+                runningCount: data.runningCount,
+                pendingCount: data.pendingCount,
+              }
+            : svc
+        )
+        return {
+          ...cluster,
+          services,
+          runningTasksCount: services.reduce((sum, s) => sum + s.runningCount, 0),
+          pendingTasksCount: services.reduce((sum, s) => sum + s.pendingCount, 0),
+        }
+      })
+
+      setClusters(updatedClusters)
+      DataCache.set("ecs-status", updatedClusters, 5 * 60 * 1000)
+
+      setUpdateResults([
+        {
+          serviceName: scaleTarget.serviceName,
+          success: true,
+          message: `Desired count updated from ${scaleTarget.desiredCount} to ${data.desiredCount}`,
+        },
+      ])
+      setScaleTarget(null)
+    } catch (err) {
+      setScaleError(err instanceof Error ? err.message : "Failed to update desired task count")
+    } finally {
+      setScaling(false)
+    }
   }
 
   const handleConnectShell = async (serviceName: string, clusterName: string) => {
@@ -814,7 +925,7 @@ export default function ECSStatusDashboard() {
                           <TableHead>Task Definition</TableHead>
                           <TableHead>Last Deployment</TableHead>
                           <TableHead>Created</TableHead>
-                          <TableHead className="w-32">Actions</TableHead>
+                          <TableHead className="w-36">Actions</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -1081,6 +1192,16 @@ export default function ECSStatusDashboard() {
                                   <Button
                                     variant="outline"
                                     size="sm"
+                                    onClick={() => openScaleDialog(service)}
+                                    className="flex items-center gap-1 hover:bg-purple-50 hover:border-purple-300"
+                                    title={`Scale desired task count for ${service.serviceName} (currently ${service.desiredCount})`}
+                                    aria-label={`Scale tasks for ${service.serviceName}`}
+                                  >
+                                    <SlidersHorizontal className="w-3 h-3" />
+                                  </Button>
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
                                     onClick={() => handleConnectShell(service.serviceName, selectedCluster)}
                                     disabled={service.runningCount === 0}
                                     className="flex items-center gap-1 hover:bg-green-50 hover:border-green-300"
@@ -1105,6 +1226,142 @@ export default function ECSStatusDashboard() {
             </CardContent>
           </Card>
         )}
+
+        <Dialog
+          open={scaleTarget !== null}
+          onOpenChange={(open) => {
+            if (!open && !scaling) {
+              setScaleTarget(null)
+              setScaleError(null)
+            }
+          }}
+        >
+          <DialogContent className="sm:max-w-md">
+            <form onSubmit={handleScaleSubmit}>
+              <DialogHeader>
+                <DialogTitle>Scale Tasks</DialogTitle>
+                <DialogDescription>
+                  Update desired task count for{" "}
+                  <span className="font-mono font-medium text-foreground">
+                    {scaleTarget?.serviceName}
+                  </span>{" "}
+                  in{" "}
+                  <span className="font-mono">{selectedCluster}</span>.
+                </DialogDescription>
+              </DialogHeader>
+
+              {scaleTarget && (
+                <div className="space-y-4 py-4">
+                  <div className="grid grid-cols-3 gap-2 rounded-md border bg-gray-50 p-3 text-center text-sm">
+                    <div>
+                      <div className="font-semibold text-green-600">{scaleTarget.runningCount}</div>
+                      <div className="text-xs text-gray-500">Running</div>
+                    </div>
+                    <div>
+                      <div className="font-semibold text-blue-600">{scaleTarget.desiredCount}</div>
+                      <div className="text-xs text-gray-500">Desired</div>
+                    </div>
+                    <div>
+                      <div className="font-semibold text-yellow-600">{scaleTarget.pendingCount}</div>
+                      <div className="text-xs text-gray-500">Pending</div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <Label htmlFor="desired-count">New Desired Task Count</Label>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="icon"
+                        onClick={() => handleScaleStep(-1)}
+                        disabled={scaling || (isDesiredCountValid && parsedDesiredCount <= 0)}
+                        aria-label="Decrease desired count"
+                      >
+                        <Minus className="h-4 w-4" />
+                      </Button>
+                      <Input
+                        id="desired-count"
+                        type="number"
+                        min={0}
+                        max={MAX_DESIRED_COUNT}
+                        step={1}
+                        value={desiredCountInput}
+                        onChange={(e) => {
+                          setDesiredCountInput(e.target.value)
+                          setScaleError(null)
+                        }}
+                        disabled={scaling}
+                        className="text-center font-mono"
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="icon"
+                        onClick={() => handleScaleStep(1)}
+                        disabled={scaling || (isDesiredCountValid && parsedDesiredCount >= MAX_DESIRED_COUNT)}
+                        aria-label="Increase desired count"
+                      >
+                        <Plus className="h-4 w-4" />
+                      </Button>
+                    </div>
+                    <p className="text-xs text-gray-500">
+                      Allowed range: 0–{MAX_DESIRED_COUNT} tasks.
+                    </p>
+                  </div>
+
+                  {isDesiredCountValid && parsedDesiredCount !== scaleTarget.desiredCount && (
+                    <Alert
+                      variant={parsedDesiredCount === 0 ? "destructive" : "default"}
+                      className="py-2"
+                    >
+                      <AlertDescription className="text-sm">
+                        {parsedDesiredCount === 0
+                          ? `This will stop all running tasks (${scaleTarget.desiredCount} → 0).`
+                          : parsedDesiredCount > scaleTarget.desiredCount
+                            ? `Adds ${parsedDesiredCount - scaleTarget.desiredCount} task${parsedDesiredCount - scaleTarget.desiredCount === 1 ? "" : "s"} (${scaleTarget.desiredCount} → ${parsedDesiredCount}).`
+                            : `Removes ${scaleTarget.desiredCount - parsedDesiredCount} task${scaleTarget.desiredCount - parsedDesiredCount === 1 ? "" : "s"} (${scaleTarget.desiredCount} → ${parsedDesiredCount}).`}
+                      </AlertDescription>
+                    </Alert>
+                  )}
+
+                  {scaleError && (
+                    <Alert variant="destructive" className="py-2">
+                      <AlertCircle className="h-4 w-4" />
+                      <AlertDescription className="text-sm">{scaleError}</AlertDescription>
+                    </Alert>
+                  )}
+                </div>
+              )}
+
+              <DialogFooter>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => {
+                    setScaleTarget(null)
+                    setScaleError(null)
+                  }}
+                  disabled={scaling}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  disabled={
+                    scaling ||
+                    !scaleTarget ||
+                    !isDesiredCountValid ||
+                    parsedDesiredCount === scaleTarget.desiredCount
+                  }
+                >
+                  {scaling && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                  Update Tasks
+                </Button>
+              </DialogFooter>
+            </form>
+          </DialogContent>
+        </Dialog>
       </div>
     </div>
   )
